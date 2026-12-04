@@ -1,6 +1,7 @@
 import os
 import uuid
 import re
+from io import BytesIO
 from fastapi import APIRouter, UploadFile, File, HTTPException, Depends
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
@@ -8,11 +9,9 @@ from backend.app.auth.dependencies import get_current_user
 from backend.app.models.user import User
 from backend.app.ai.yolo_service import yolo_detector
 from backend.app.services.department_service import canonicalize_category
+from backend.app.services.storage_service import storage_service
 
 router = APIRouter(prefix="/uploads", tags=["Uploads"])
-
-UPLOAD_DIR = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "uploads"))
-os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 # Allowed formats: images, videos, audio, pdf documents
 ALLOWED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
@@ -24,17 +23,15 @@ ALLOWED_EXTENSIONS = ALLOWED_IMAGE_EXTS | ALLOWED_VIDEO_EXTS | ALLOWED_AUDIO_EXT
 MAX_UPLOAD_SIZE_MB = int(os.getenv("MAX_UPLOAD_SIZE_MB", "25"))
 MAX_FILE_SIZE = MAX_UPLOAD_SIZE_MB * 1024 * 1024
 
-def _resolve_safe_upload_path(image_or_audio_url: str) -> str:
-    """Resolve an uploaded file URL safely within UPLOAD_DIR, blocking path traversal."""
-    clean_path = (image_or_audio_url or "").strip().lstrip("/")
-    if clean_path.startswith("uploads/"):
-        clean_path = clean_path[len("uploads/"):]
-    if not clean_path:
+def _resolve_safe_upload_key(image_or_audio_url: str) -> str:
+    """Extract and validate an uploaded object key, blocking path traversal."""
+    try:
+        key = storage_service.extract_key(image_or_audio_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not key:
         raise HTTPException(status_code=400, detail="Invalid upload file reference.")
-    abs_path = os.path.realpath(os.path.join(UPLOAD_DIR, clean_path))
-    if not abs_path.startswith(UPLOAD_DIR + os.sep):
-        raise HTTPException(status_code=400, detail="Invalid upload path.")
-    return abs_path
+    return key
 
 MAGIC_SIGNATURES = {
     ".jpg": [b"\xFF\xD8\xFF"],
@@ -105,25 +102,27 @@ def upload_file(
             raise HTTPException(status_code=400, detail="File content signature does not match WAV audio format.")
 
     unique_filename = f"{uuid.uuid4().hex}{ext}"
-    dest_path = os.path.join(UPLOAD_DIR, unique_filename)
 
     total_bytes = len(first_chunk)
-    with open(dest_path, "wb") as buffer:
-        buffer.write(first_chunk)
-        while True:
-            chunk = file.file.read(64 * 1024)
-            if not chunk:
-                break
-            total_bytes += len(chunk)
-            if total_bytes > MAX_FILE_SIZE:
-                buffer.close()
-                if os.path.exists(dest_path):
-                    os.remove(dest_path)
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"File exceeds maximum allowed size of {MAX_FILE_SIZE // (1024 * 1024)} MB."
-                )
-            buffer.write(chunk)
+    buffer = BytesIO()
+    buffer.write(first_chunk)
+    while True:
+        chunk = file.file.read(64 * 1024)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > MAX_FILE_SIZE:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File exceeds maximum allowed size of {MAX_FILE_SIZE // (1024 * 1024)} MB."
+            )
+        buffer.write(chunk)
+
+    saved_url = storage_service.save_bytes(
+        unique_filename,
+        buffer.getvalue(),
+        content_type=file.content_type
+    )
 
     media_type = "IMAGE"
     if ext in ALLOWED_VIDEO_EXTS:
@@ -134,7 +133,7 @@ def upload_file(
         media_type = "DOCUMENT"
 
     return {
-        "url": f"/uploads/{unique_filename}",
+        "url": saved_url,
         "filename": unique_filename,
         "size_bytes": total_bytes,
         "media_type": media_type
@@ -149,15 +148,18 @@ def detect_yolo_objects(
     Visual civic defect detection on an uploaded image:
     Potholes, garbage piles, overflowing bins, road damage, waterlogging, damaged infrastructure.
     """
-    abs_path = _resolve_safe_upload_path(req.image_url)
-    if not os.path.exists(abs_path):
-        raise HTTPException(status_code=404, detail="Uploaded image file not found on disk.")
+    key = _resolve_safe_upload_key(req.image_url)
+    if not storage_service.exists(key):
+        raise HTTPException(status_code=404, detail="Uploaded image file not found.")
 
-    res = yolo_detector.detect_objects(
-        image_path=abs_path,
-        category_hint=req.category_hint,
-        text_context=req.text_context
-    )
+    with storage_service.local_readable_path(key) as local_path:
+        if not local_path:
+            raise HTTPException(status_code=404, detail="Uploaded image file not found.")
+        res = yolo_detector.detect_objects(
+            image_path=local_path,
+            category_hint=req.category_hint,
+            text_context=req.text_context
+        )
     return res
 
 @router.post("/transcribe-audio")
@@ -169,9 +171,9 @@ def transcribe_audio(
     Audio Speech-to-Text transcription endpoint.
     Disabled until an external or local STT engine is configured.
     """
-    abs_path = _resolve_safe_upload_path(req.audio_url)
-    if not os.path.exists(abs_path):
-        raise HTTPException(status_code=404, detail="Audio file not found on disk.")
+    key = _resolve_safe_upload_key(req.audio_url)
+    if not storage_service.exists(key):
+        raise HTTPException(status_code=404, detail="Audio file not found.")
 
     raise HTTPException(
         status_code=501,
@@ -187,12 +189,15 @@ def verify_image_relevance(
     Evaluates evidence photograph relevance to the declared municipal complaint category.
     """
     category = canonicalize_category(req.category)
-    abs_path = _resolve_safe_upload_path(req.image_url)
+    key = _resolve_safe_upload_key(req.image_url)
 
-    if not os.path.exists(abs_path):
-        raise HTTPException(status_code=404, detail="Uploaded image file not found on disk.")
+    if not storage_service.exists(key):
+        raise HTTPException(status_code=404, detail="Uploaded image file not found.")
 
-    yolo_res = yolo_detector.detect_objects(abs_path, category_hint=category, text_context=req.description)
+    with storage_service.local_readable_path(key) as local_path:
+        if not local_path:
+            raise HTTPException(status_code=404, detail="Uploaded image file not found.")
+        yolo_res = yolo_detector.detect_objects(local_path, category_hint=category, text_context=req.description)
     if yolo_res["detected"] and len(yolo_res["objects"]) > 0:
         primary = yolo_res["objects"][0]
         return {

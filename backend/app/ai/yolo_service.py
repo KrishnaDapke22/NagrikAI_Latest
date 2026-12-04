@@ -1,9 +1,11 @@
 import os
+import io
 import json
 import math
 from typing import List, Dict, Any, Optional, Tuple
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 import numpy as np
+from backend.app.services.storage_service import storage_service
 
 # Supported civic detection classes
 CIVIC_CLASSES = {
@@ -213,11 +215,16 @@ class CivicYOLODetector:
                     draw.rectangle([x1, max(0, y1 - label_h), x1 + label_w, y1], fill=color)
                     draw.text((x1 + 4, max(0, y1 - label_h) + 2), label_text, fill="#FFFFFF")
 
-                # Save annotated image consistently as JPEG
+                # Save annotated image consistently as JPEG (to S3 bucket or local uploads)
                 base_stem = os.path.splitext(os.path.basename(image_path))[0]
                 annotated_filename = f"yolo_annotated_{base_stem}.jpg"
-                annotated_dest = os.path.join(self.upload_dir, annotated_filename)
-                annotated_img.save(annotated_dest, "JPEG", quality=90)
+                out_buf = io.BytesIO()
+                annotated_img.save(out_buf, "JPEG", quality=90)
+                annotated_url = storage_service.save_bytes(
+                    annotated_filename,
+                    out_buf.getvalue(),
+                    content_type="image/jpeg"
+                )
 
                 primary = filtered_objects[0]
                 return {
@@ -227,7 +234,7 @@ class CivicYOLODetector:
                     "primary_label": primary["display_name"],
                     "recommended_category": primary["category"],
                     "confidence": primary["confidence"],
-                    "annotated_image_url": f"/uploads/{annotated_filename}",
+                    "annotated_image_url": annotated_url,
                     "objects_count": len(filtered_objects),
                     "summary": f"Detected {primary['display_name']} with {int(primary['confidence'] * 100)}% visual certainty."
                 }

@@ -30,15 +30,21 @@ if not db_file.exists():
 DATABASE_URL = os.getenv("DATABASE_URL")
 if not DATABASE_URL or DATABASE_URL in ("sqlite:///./nagrikai.db", "sqlite:///nagrikai.db", "sqlite:///./civicai.db", "sqlite:///civicai.db", "sqlite:///:memory:"):
     DATABASE_URL = f"sqlite:///{db_file.as_posix()}"
+elif DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
 
 connect_args = {}
+engine_kwargs = {"echo": False}
 if DATABASE_URL.startswith("sqlite"):
     connect_args = {"check_same_thread": False}
+else:
+    engine_kwargs["pool_pre_ping"] = True
+    engine_kwargs["pool_recycle"] = 300
 
 engine = create_engine(
     DATABASE_URL,
     connect_args=connect_args,
-    echo=False
+    **engine_kwargs
 )
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
